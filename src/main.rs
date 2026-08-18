@@ -1,4 +1,5 @@
 use bevy::prelude::*;
+use std::collections::HashMap;
 use std::ops::{Add, Mul};
 
 #[derive(Component, Default)]
@@ -43,15 +44,56 @@ impl Default for ExternalPotential {
 
 /// Pairwise potential V(distance); force is -V'(d) along the separation.
 #[derive(Resource)]
-struct PairPotential(fn(f32) -> f32);
+struct PairPotential {
+    v: fn(f32) -> f32,
+    /// Interactions at or beyond this distance are zero; f32::INFINITY = all pairs.
+    cutoff: f32,
+}
 
 impl PairPotential {
     fn force(&self, distance: Vec2) -> Vec2 {
         let length = distance.length();
-        if length <= EPS {
+        if length <= EPS || length >= self.cutoff {
             return Vec2::ZERO;
         }
-        ((self.0)(length - EPS) - (self.0)(length + EPS)) / (2. * EPS) * distance / length
+        ((self.v)(length - EPS) - (self.v)(length + EPS)) / (2. * EPS) * distance / length
+    }
+
+    /// Net pair force on each particle. Finite cutoff: spatial-hash grid with
+    /// cell = cutoff, so only the 9 surrounding cells are scanned (O(n·k)).
+    /// Infinite cutoff: all pairs (O(n²)).
+    fn forces(&self, positions: &[Vec2]) -> Vec<Vec2> {
+        let mut forces = vec![Vec2::ZERO; positions.len()];
+        if self.cutoff.is_finite() {
+            let key = |p: Vec2| (p / self.cutoff).floor().as_ivec2();
+            let mut grid: HashMap<IVec2, Vec<usize>> = HashMap::new();
+            for (i, &p) in positions.iter().enumerate() {
+                grid.entry(key(p)).or_default().push(i);
+            }
+            for (i, &p) in positions.iter().enumerate() {
+                for dy in -1..=1 {
+                    for dx in -1..=1 {
+                        let Some(cell) = grid.get(&(key(p) + IVec2::new(dx, dy))) else {
+                            continue;
+                        };
+                        for &j in cell {
+                            if j != i {
+                                forces[i] += self.force(p - positions[j]);
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            for i in 0..positions.len() {
+                for j in 0..i {
+                    let f = self.force(positions[i] - positions[j]);
+                    forces[i] += f;
+                    forces[j] -= f;
+                }
+            }
+        }
+        forces
     }
 }
 
@@ -59,7 +101,10 @@ impl Default for PairPotential {
     fn default() -> Self {
         const G: f32 = 1e6;
         const SOFTENING: f32 = 2. * PARTICLE_RADIUS;
-        Self(|distance| -G / (distance * distance + SOFTENING * SOFTENING).sqrt())
+        Self {
+            v: |distance| -G / (distance * distance + SOFTENING * SOFTENING).sqrt(),
+            cutoff: f32::INFINITY,
+        }
     }
 }
 
@@ -149,17 +194,16 @@ impl PhysicsPlugin {
         window: Single<&Window>,
     ) {
         let half = Vec2::new(window.width(), window.height()) / 2. - Vec2::splat(PARTICLE_RADIUS);
+        let mut positions = Vec::new();
         for (mut particle, transform) in particles.iter_mut() {
             let q = transform.translation.truncate();
             particle.force =
                 external.force(q, half) + potential_field.force(q) + flow_field.sample(q);
+            positions.push(q);
         }
 
-        let mut pairs = particles.iter_combinations_mut::<2>();
-        while let Some([(mut p1, t1), (mut p2, t2)]) = pairs.fetch_next() {
-            let f = pair.force((t1.translation - t2.translation).truncate());
-            p1.force += f;
-            p2.force -= f;
+        for ((mut particle, _), force) in particles.iter_mut().zip(pair.forces(&positions)) {
+            particle.force += force;
         }
     }
 
@@ -249,6 +293,29 @@ impl UxPlugin {
 impl Plugin for UxPlugin {
     fn build(&self, app: &mut App) {
         app.add_systems(Update, (Self::spawn_particle, Self::draw_fields));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grid_forces_match_brute_force() {
+        let v = |d: f32| (25. - d).max(0.).powi(2);
+        let grid = PairPotential { v, cutoff: 30. };
+        let brute = PairPotential { v, cutoff: f32::INFINITY };
+
+        let mut seed = 1u32;
+        let mut rand = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 8) as f32 / (1 << 24) as f32 * 400. - 200.
+        };
+        let positions: Vec<Vec2> = (0..100).map(|_| Vec2::new(rand(), rand())).collect();
+
+        for (a, b) in grid.forces(&positions).iter().zip(brute.forces(&positions)) {
+            assert!((*a - b).length() < 1e-2, "{a} vs {b}");
+        }
     }
 }
 

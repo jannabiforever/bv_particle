@@ -290,6 +290,15 @@ impl UxPlugin {
     }
 }
 
+fn main() {
+    App::new()
+        .add_plugins((DefaultPlugins, PhysicsPlugin, UxPlugin))
+        .add_systems(Startup, |mut commands: Commands| {
+            commands.spawn(Camera2d);
+        })
+        .run();
+}
+
 impl Plugin for UxPlugin {
     fn build(&self, app: &mut App) {
         app.add_systems(Update, (Self::spawn_particle, Self::draw_fields));
@@ -304,7 +313,10 @@ mod tests {
     fn grid_forces_match_brute_force() {
         let v = |d: f32| (25. - d).max(0.).powi(2);
         let grid = PairPotential { v, cutoff: 30. };
-        let brute = PairPotential { v, cutoff: f32::INFINITY };
+        let brute = PairPotential {
+            v,
+            cutoff: f32::INFINITY,
+        };
 
         let mut seed = 1u32;
         let mut rand = || {
@@ -317,13 +329,4 @@ mod tests {
             assert!((*a - b).length() < 1e-2, "{a} vs {b}");
         }
     }
-}
-
-fn main() {
-    App::new()
-        .add_plugins((DefaultPlugins, PhysicsPlugin, UxPlugin))
-        .add_systems(Startup, |mut commands: Commands| {
-            commands.spawn(Camera2d);
-        })
-        .run();
 }
